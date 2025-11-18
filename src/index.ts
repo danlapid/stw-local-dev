@@ -183,7 +183,7 @@ class CloudflareToOtelConverter {
 					attributes: {
 						'http.response.status_code': returnEvent.info.statusCode.toString(),
 						'response.type': 'fetch'
-					}
+					}ada
 				});
 			}
 
