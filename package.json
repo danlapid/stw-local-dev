@@ -18,6 +18,10 @@
 		"@types/node": "^20.11.17",
 		"typescript": "^5.5.2",
 		"vitest": "~3.2.0",
-		"wrangler": "https://pkg.pr.new/wrangler@10703"
+		"wrangler": "file:../workers-sdk/packages/wrangler",
+		"workerd": "^1.20260422.2"
+	},
+	"overrides": {
+		"workerd": "$workerd"
 	}
 }

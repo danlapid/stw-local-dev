@@ -6,7 +6,7 @@
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "stw-local-dev",
 	"main": "src/index.ts",
-	"compatibility_date": "2025-09-18",
+	"compatibility_date": "2026-04-18",
 	"observability": {
 		"enabled": false
 	},
@@ -16,7 +16,7 @@
 		}
 	],
 	"compatibility_flags": [
-		"streaming_tail_worker"
+		"streaming_tail_worker", "experimental"
 	],
 	"vars": {
 		"OTEL_ENDPOINT": "http://localhost:4318/v1/traces",
@@ -50,6 +50,13 @@
 		{
 			"binding": "UPLOADS",
 			"bucket_name": "demo-uploads-bucket"
+		}
+	],
+	"workflows": [
+		{
+			"name": "tenant-workflow",
+			"binding": "TENANT_WORKFLOW",
+			"class_name": "TenantWorkflow"
 		}
 	],
 	"queues": {

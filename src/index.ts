@@ -1,4 +1,53 @@
 import { SpanStatusCode, SpanKind } from '@opentelemetry/api';
+import { WorkflowEntrypoint, WorkflowEvent, WorkflowStep } from 'cloudflare:workers';
+
+// `ctx.tracing` is not yet in the public Workers types. This tiny helper lets
+// us call `enterSpan` / `setAttribute` without scattering `as any` and without
+// crashing locally if tracing is not wired up.
+type TraceSpan = { setAttribute?: (key: string, value: unknown) => void };
+type TraceApi = {
+	enterSpan: <T>(name: string, fn: (span: TraceSpan) => Promise<T> | T) => Promise<T>;
+};
+
+function getTracing(ctx: unknown): TraceApi {
+	const tracing = (ctx as { tracing?: unknown } | null | undefined)?.tracing;
+	if (tracing && typeof (tracing as TraceApi).enterSpan === 'function') {
+		return tracing as TraceApi;
+	}
+	// Fallback no-op: still runs the function, just without producing a span.
+	return {
+		async enterSpan<T>(_name: string, fn: (span: TraceSpan) => Promise<T> | T) {
+			return await fn({ setAttribute: () => {} });
+		},
+	};
+}
+
+export class TenantWorkflow extends WorkflowEntrypoint<Env, { name?: string }> {
+	async run(event: WorkflowEvent<{ name?: string }>, step: WorkflowStep) {
+		const name = event.payload?.name ?? 'world';
+		console.log('starting workflow for', name);
+
+		const tracing = getTracing(this.ctx);
+
+		const summary = await tracing.enterSpan('workflow.run', async (span) => {
+			span.setAttribute?.('workflow.name', 'tenant');
+			span.setAttribute?.('workflow.payload.name', name);
+
+			const shouted = await step.do('shout it', async () => {
+				return tracing.enterSpan('shout', async (s) => {
+					const result = name.toUpperCase() + '!!!';
+					s.setAttribute?.('shout.length', result.length);
+					console.warn('shouting:', result);
+					return result;
+				});
+			});
+			return shouted;
+		});
+
+		console.log('done, returning', summary);
+		return summary;
+	}
+}
 
 interface OtelSpan {
 	traceId: string;
@@ -454,276 +503,422 @@ export default {
 	},
 
 	async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-		console.log("Starting comprehensive Cloudflare bindings demo");
+		const tracing = getTracing(ctx);
+		const url = new URL(request.url);
 
-		const startTime = Date.now();
-		const results = {
-			timestamp: new Date().toISOString(),
-			operations: [] as string[],
-			timings: {} as Record<string, number>
-		};
+		return tracing.enterSpan('fetch.handler', async (rootSpan) => {
+			rootSpan.setAttribute?.('http.method', request.method);
+			rootSpan.setAttribute?.('http.url', request.url);
+			rootSpan.setAttribute?.('http.route', url.pathname);
 
-		try {
-			// 1. KV Operations - Check cache first
-			console.log("1. Checking KV cache");
-			const cacheKey = 'demo:last-run';
-			const lastRun = await env.CACHE_KV?.get(cacheKey);
-			results.operations.push(`KV GET: ${cacheKey} = ${lastRun}`);
-
-			// 2. External API call with caching
-			console.log("2. Fetching external API data");
-			let ipData;
-			const ipCacheKey = 'demo:ip-data';
-			const cachedIpData = await env.CACHE_KV?.get(ipCacheKey);
-
-			if (cachedIpData) {
-				console.log("Using cached IP data");
-				ipData = JSON.parse(cachedIpData);
-				results.operations.push("Using cached IP data");
-			} else {
-				console.log("Fetching fresh IP data");
-				const response = await fetch("https://api.ipify.org?format=json");
-				ipData = await response.json() as { ip: string };
-
-				// Cache for 5 minutes
-				await env.CACHE_KV?.put(ipCacheKey, JSON.stringify(ipData), { expirationTtl: 300 });
-				results.operations.push(`Fetched fresh IP: ${ipData.ip}`);
+			// Workflow trigger route
+			if (url.pathname === '/workflow') {
+				return tracing.enterSpan('route.workflow.create', async (span) => {
+					const name = url.searchParams.get('name') ?? undefined;
+					span.setAttribute?.('workflow.payload.name', name ?? '(default)');
+					const instance = await env.TENANT_WORKFLOW.create({ params: { name } });
+					span.setAttribute?.('workflow.instance.id', instance.id);
+					const status = await instance.status();
+					return new Response(JSON.stringify({ id: instance.id, status }, null, 2), {
+						headers: { 'Content-Type': 'application/json' }
+					});
+				});
 			}
 
-			// 3. D1 Database Operations
-			console.log("3. Database operations");
-			try {
-				// Create table if not exists
-				await env.DB?.prepare(`
-					CREATE TABLE IF NOT EXISTS requests (
-						id INTEGER PRIMARY KEY AUTOINCREMENT,
-						ip TEXT,
-						timestamp INTEGER,
-						user_agent TEXT
-					)
-				`).run();
-
-				// Insert current request
-				const insertResult = await env.DB?.prepare(`
-					INSERT INTO requests (ip, timestamp, user_agent)
-					VALUES (?1, ?2, ?3)
-				`).bind(
-					ipData.ip,
-					startTime,
-					request.headers.get('User-Agent') || 'Unknown'
-				).run();
-
-				results.operations.push(`DB INSERT: ID ${insertResult?.meta?.last_row_id}`);
-
-				// Query recent requests
-				const recentRequests = await env.DB?.prepare(`
-					SELECT COUNT(*) as count FROM requests
-					WHERE timestamp > ?1
-				`).bind(startTime - 3600000).first(); // Last hour
-
-				results.operations.push(`DB SELECT: ${recentRequests?.count} requests in last hour`);
-			} catch (dbError) {
-				console.log("DB operations skipped (not configured)");
-				results.operations.push("DB operations skipped (not configured)");
+			// Workflow status route: /workflow/status?id=<id>
+			if (url.pathname === '/workflow/status') {
+				return tracing.enterSpan('route.workflow.status', async (span) => {
+					const id = url.searchParams.get('id');
+					span.setAttribute?.('workflow.instance.id', id ?? '(missing)');
+					if (!id) {
+						return new Response(JSON.stringify({ error: 'missing id query param' }), {
+							status: 400,
+							headers: { 'Content-Type': 'application/json' }
+						});
+					}
+					const instance = await env.TENANT_WORKFLOW.get(id);
+					const status = await instance.status();
+					return new Response(JSON.stringify({ id: instance.id, status }, null, 2), {
+						headers: { 'Content-Type': 'application/json' }
+					});
+				});
 			}
 
-			// 4. R2 Storage Operations
-			console.log("4. R2 storage operations");
-			try {
-				const filename = `demo-${Date.now()}.json`;
-				const demoData = {
-					request_id: crypto.randomUUID(),
-					timestamp: startTime,
-					ip: ipData.ip,
-					metadata: "Generated by Cloudflare Workers demo"
-				};
+			console.log("Starting comprehensive Cloudflare bindings demo");
 
-				// Upload to R2
-				await env.ASSETS?.put(filename, JSON.stringify(demoData, null, 2), {
-					httpMetadata: {
-						contentType: 'application/json'
-					},
-					customMetadata: {
-						source: 'cloudflare-workers-demo',
-						timestamp: startTime.toString()
+			const startTime = Date.now();
+			const results = {
+				timestamp: new Date().toISOString(),
+				operations: [] as string[],
+				timings: {} as Record<string, number>
+			};
+
+			try {
+				// 1. KV Operations - Check cache first
+				const cacheKey = 'demo:last-run';
+				const lastRun = await tracing.enterSpan('step.1.kv.get-last-run', async (span) => {
+					span.setAttribute?.('kv.binding', 'CACHE_KV');
+					span.setAttribute?.('kv.key', cacheKey);
+					console.log("1. Checking KV cache");
+					const value = await env.CACHE_KV?.get(cacheKey);
+					span.setAttribute?.('kv.hit', value != null);
+					return value;
+				});
+				results.operations.push(`KV GET: ${cacheKey} = ${lastRun}`);
+
+				// 2. External API call with caching
+				const ipCacheKey = 'demo:ip-data';
+				const ipData = await tracing.enterSpan('step.2.external-api', async (span) => {
+					console.log("2. Fetching external API data");
+					const cachedIpData = await tracing.enterSpan('kv.get-ip-cache', async (s) => {
+						s.setAttribute?.('kv.binding', 'CACHE_KV');
+						s.setAttribute?.('kv.key', ipCacheKey);
+						const v = await env.CACHE_KV?.get(ipCacheKey);
+						s.setAttribute?.('kv.hit', v != null);
+						return v;
+					});
+
+					if (cachedIpData) {
+						span.setAttribute?.('cache.hit', true);
+						console.log("Using cached IP data");
+						results.operations.push("Using cached IP data");
+						return JSON.parse(cachedIpData) as { ip: string };
+					}
+
+					span.setAttribute?.('cache.hit', false);
+					return tracing.enterSpan('http.fetch.ipify', async (s) => {
+						s.setAttribute?.('http.url', 'https://api.ipify.org?format=json');
+						console.log("Fetching fresh IP data");
+						const response = await fetch("https://api.ipify.org?format=json");
+						s.setAttribute?.('http.status_code', response.status);
+						const data = await response.json() as { ip: string };
+						// Cache for 5 minutes
+						await tracing.enterSpan('kv.put-ip-cache', async (ps) => {
+							ps.setAttribute?.('kv.binding', 'CACHE_KV');
+							ps.setAttribute?.('kv.key', ipCacheKey);
+							ps.setAttribute?.('kv.ttl', 300);
+							await env.CACHE_KV?.put(ipCacheKey, JSON.stringify(data), { expirationTtl: 300 });
+						});
+						results.operations.push(`Fetched fresh IP: ${data.ip}`);
+						return data;
+					});
+				});
+
+				// 3. D1 Database Operations
+				await tracing.enterSpan('step.3.d1', async (span) => {
+					span.setAttribute?.('db.system', 'd1');
+					span.setAttribute?.('db.binding', 'DB');
+					console.log("3. Database operations");
+					try {
+						await tracing.enterSpan('db.create-table.requests', async () => {
+							await env.DB?.prepare(`
+								CREATE TABLE IF NOT EXISTS requests (
+									id INTEGER PRIMARY KEY AUTOINCREMENT,
+									ip TEXT,
+									timestamp INTEGER,
+									user_agent TEXT
+								)
+							`).run();
+						});
+
+						const insertResult = await tracing.enterSpan('db.insert.requests', async (s) => {
+							s.setAttribute?.('db.statement', 'INSERT INTO requests');
+							return env.DB?.prepare(`
+								INSERT INTO requests (ip, timestamp, user_agent)
+								VALUES (?1, ?2, ?3)
+							`).bind(
+								ipData.ip,
+								startTime,
+								request.headers.get('User-Agent') || 'Unknown'
+							).run();
+						});
+						results.operations.push(`DB INSERT: ID ${insertResult?.meta?.last_row_id}`);
+
+						const recentRequests = await tracing.enterSpan('db.select.recent-requests', async (s) => {
+							s.setAttribute?.('db.statement', 'SELECT COUNT(*) FROM requests');
+							return env.DB?.prepare(`
+								SELECT COUNT(*) as count FROM requests
+								WHERE timestamp > ?1
+							`).bind(startTime - 3600000).first(); // Last hour
+						});
+						span.setAttribute?.('db.rows.last_hour', Number(recentRequests?.count ?? 0));
+						results.operations.push(`DB SELECT: ${recentRequests?.count} requests in last hour`);
+					} catch (dbError) {
+						span.setAttribute?.('error', true);
+						console.log("DB operations skipped (not configured)");
+						results.operations.push("DB operations skipped (not configured)");
 					}
 				});
 
-				results.operations.push(`R2 PUT: ${filename}`);
+				// 4. R2 Storage Operations
+				await tracing.enterSpan('step.4.r2', async (span) => {
+					span.setAttribute?.('r2.binding', 'ASSETS');
+					console.log("4. R2 storage operations");
+					try {
+						const filename = `demo-${Date.now()}.json`;
+						span.setAttribute?.('r2.object.key', filename);
+						const demoData = {
+							request_id: crypto.randomUUID(),
+							timestamp: startTime,
+							ip: ipData.ip,
+							metadata: "Generated by Cloudflare Workers demo"
+						};
 
-				// List recent objects
-				const listing = await env.ASSETS?.list({ limit: 5 });
-				results.operations.push(`R2 LIST: ${listing?.objects?.length || 0} recent objects`);
-			} catch (r2Error) {
-				console.log("R2 operations skipped (not configured)");
-				results.operations.push("R2 operations skipped (not configured)");
-			}
+						await tracing.enterSpan('r2.put', async (s) => {
+							s.setAttribute?.('r2.object.key', filename);
+							await env.ASSETS?.put(filename, JSON.stringify(demoData, null, 2), {
+								httpMetadata: { contentType: 'application/json' },
+								customMetadata: {
+									source: 'cloudflare-workers-demo',
+									timestamp: startTime.toString()
+								}
+							});
+						});
+						results.operations.push(`R2 PUT: ${filename}`);
 
-			// 5. Queue Operations - Send analytics event
-			console.log("5. Queue operations");
-			try {
-				const analyticsEvent = {
-					type: 'demo_request',
-					userId: 'demo-user',
-					timestamp: startTime,
-					data: {
-						ip: ipData.ip,
-						userAgent: request.headers.get('User-Agent'),
-						path: new URL(request.url).pathname,
-						operationCount: results.operations.length
+						const listing = await tracing.enterSpan('r2.list', async (s) => {
+							s.setAttribute?.('r2.list.limit', 5);
+							return env.ASSETS?.list({ limit: 5 });
+						});
+						span.setAttribute?.('r2.list.count', listing?.objects?.length ?? 0);
+						results.operations.push(`R2 LIST: ${listing?.objects?.length || 0} recent objects`);
+					} catch (r2Error) {
+						span.setAttribute?.('error', true);
+						console.log("R2 operations skipped (not configured)");
+						results.operations.push("R2 operations skipped (not configured)");
 					}
-				};
+				});
 
-				await env.ANALYTICS_QUEUE?.send(analyticsEvent);
-				results.operations.push("QUEUE SEND: Analytics event queued");
-			} catch (queueError) {
-				console.log("Queue operations skipped (not configured)");
-				results.operations.push("Queue operations skipped (not configured)");
+				// 5. Queue Operations - Send analytics event
+				await tracing.enterSpan('step.5.queue.send', async (span) => {
+					span.setAttribute?.('queue.binding', 'ANALYTICS_QUEUE');
+					console.log("5. Queue operations");
+					try {
+						const analyticsEvent = {
+							type: 'demo_request',
+							userId: 'demo-user',
+							timestamp: startTime,
+							data: {
+								ip: ipData.ip,
+								userAgent: request.headers.get('User-Agent'),
+								path: url.pathname,
+								operationCount: results.operations.length
+							}
+						};
+						span.setAttribute?.('queue.event.type', analyticsEvent.type);
+						await env.ANALYTICS_QUEUE?.send(analyticsEvent);
+						results.operations.push("QUEUE SEND: Analytics event queued");
+					} catch (queueError) {
+						span.setAttribute?.('error', true);
+						console.log("Queue operations skipped (not configured)");
+						results.operations.push("Queue operations skipped (not configured)");
+					}
+				});
+
+				// 6. Service Binding (if available)
+				await tracing.enterSpan('step.6.service-binding', async (span) => {
+					span.setAttribute?.('service.binding', 'AUTH_SERVICE');
+					console.log("6. Service binding operations");
+					try {
+						if (env.AUTH_SERVICE) {
+							const authResponse = await env.AUTH_SERVICE.fetch(new Request('https://auth/validate', {
+								method: 'POST',
+								headers: { 'Content-Type': 'application/json' },
+								body: JSON.stringify({ token: 'demo-token' })
+							}));
+							span.setAttribute?.('http.status_code', authResponse.status);
+							const authResult = await authResponse.json();
+							results.operations.push(`AUTH SERVICE: ${authResponse.status} - ${JSON.stringify(authResult)}`);
+						} else {
+							span.setAttribute?.('service.configured', false);
+							results.operations.push("AUTH SERVICE: Not configured");
+						}
+					} catch (authError) {
+						span.setAttribute?.('error', true);
+						results.operations.push("AUTH SERVICE: Error or not configured");
+					}
+				});
+
+				// 7. More KV operations - Update counters and cache
+				const newCount = await tracing.enterSpan('step.7.kv.counters', async (span) => {
+					span.setAttribute?.('kv.binding', 'CACHE_KV');
+					console.log("7. Updating counters and cache");
+					const counterKey = 'demo:request-count';
+					const currentCount = await tracing.enterSpan('kv.get.counter', async (s) => {
+						s.setAttribute?.('kv.key', counterKey);
+						return env.CACHE_KV?.get(counterKey);
+					});
+					const updated = (parseInt(currentCount || '0') + 1).toString();
+					await tracing.enterSpan('kv.put.counter', async (s) => {
+						s.setAttribute?.('kv.key', counterKey);
+						s.setAttribute?.('kv.value', updated);
+						await env.CACHE_KV?.put(counterKey, updated);
+					});
+					await tracing.enterSpan('kv.put.last-run', async (s) => {
+						s.setAttribute?.('kv.key', cacheKey);
+						s.setAttribute?.('kv.ttl', 3600);
+						await env.CACHE_KV?.put(cacheKey, startTime.toString(), { expirationTtl: 3600 });
+					});
+					results.operations.push(`KV PUT: Request count = ${updated}`);
+					results.operations.push(`KV PUT: Last run timestamp cached`);
+					return updated;
+				});
+
+				// 8. Environment and runtime info
+				await tracing.enterSpan('step.8.runtime-info', async (span) => {
+					console.log("8. Runtime information");
+					span.setAttribute?.('env.ENVIRONMENT', env.ENVIRONMENT || 'development');
+					span.setAttribute?.('env.api_secret_configured', !!env.API_SECRET);
+					results.operations.push(`Environment: ${env.ENVIRONMENT || 'development'}`);
+					results.operations.push(`API Secret configured: ${!!env.API_SECRET}`);
+				});
+
+				// Calculate total time
+				const totalTime = Date.now() - startTime;
+				results.timings.total_ms = totalTime;
+				results.operations.push(`Total execution time: ${totalTime}ms`);
+				rootSpan.setAttribute?.('demo.operations.count', results.operations.length);
+				rootSpan.setAttribute?.('demo.duration_ms', totalTime);
+
+				console.log("Demo completed successfully");
+
+				// Return comprehensive response
+				const response = new Response(JSON.stringify({
+					message: "Cloudflare Workers Bindings Demo - Complete!",
+					summary: {
+						operations_performed: results.operations.length,
+						execution_time_ms: totalTime,
+						ip_address: ipData.ip,
+						request_count: newCount
+					},
+					details: results,
+					trace_info: "Check Jaeger UI at http://localhost:16686 for detailed trace visualization"
+				}, null, 2), {
+					headers: {
+						'Content-Type': 'application/json',
+						'X-Demo-Operations': results.operations.length.toString(),
+						'X-Demo-Time': totalTime.toString()
+					}
+				});
+				rootSpan.setAttribute?.('http.status_code', response.status);
+
+				// Demonstrate work continuing after response returned via ctx.waitUntil
+				ctx.waitUntil(tracing.enterSpan('waitUntil.post-response', async (span) => {
+					console.log("Handler returned, but work continues via ctx.waitUntil...");
+
+					await tracing.enterSpan('sleep', async (s) => {
+						s.setAttribute?.('sleep.ms', 20);
+						await new Promise(resolve => setTimeout(resolve, 20));
+					});
+
+					const postResponseData = await tracing.enterSpan('kv.get.post-response', async (s) => {
+						s.setAttribute?.('kv.key', 'post-response-demo');
+						return env.CACHE_KV.get("post-response-demo");
+					});
+					span.setAttribute?.('kv.post-response.hit', postResponseData != null);
+					console.log("Post-response KV get completed:", postResponseData || "null");
+
+					await tracing.enterSpan('kv.put.last-post-response', async (s) => {
+						s.setAttribute?.('kv.key', 'last-post-response');
+						await env.CACHE_KV.put("last-post-response", new Date().toISOString());
+					});
+				}));
+
+				return response;
+
+			} catch (error) {
+				rootSpan.setAttribute?.('error', true);
+				rootSpan.setAttribute?.('error.message', error instanceof Error ? error.message : String(error));
+				console.error("Demo failed:", error);
+				return new Response(JSON.stringify({
+					error: "Demo failed",
+					message: error instanceof Error ? error.message : 'Unknown error',
+					operations_completed: results.operations,
+					partial_results: results
+				}, null, 2), {
+					status: 500,
+					headers: { 'Content-Type': 'application/json' }
+				});
 			}
-
-			// 6. Service Binding (if available)
-			console.log("6. Service binding operations");
-			try {
-				if (env.AUTH_SERVICE) {
-					const authResponse = await env.AUTH_SERVICE.fetch(new Request('https://auth/validate', {
-						method: 'POST',
-						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify({ token: 'demo-token' })
-					}));
-
-					const authResult = await authResponse.json();
-					results.operations.push(`AUTH SERVICE: ${authResponse.status} - ${JSON.stringify(authResult)}`);
-				} else {
-					results.operations.push("AUTH SERVICE: Not configured");
-				}
-			} catch (authError) {
-				results.operations.push("AUTH SERVICE: Error or not configured");
-			}
-
-			// 7. More KV operations - Update counters and cache
-			console.log("7. Updating counters and cache");
-			const counterKey = 'demo:request-count';
-			const currentCount = await env.CACHE_KV?.get(counterKey);
-			const newCount = (parseInt(currentCount || '0') + 1).toString();
-			await env.CACHE_KV?.put(counterKey, newCount);
-			await env.CACHE_KV?.put(cacheKey, startTime.toString(), { expirationTtl: 3600 });
-
-			results.operations.push(`KV PUT: Request count = ${newCount}`);
-			results.operations.push(`KV PUT: Last run timestamp cached`);
-
-			// 8. Environment and runtime info
-			console.log("8. Runtime information");
-			results.operations.push(`Environment: ${env.ENVIRONMENT || 'development'}`);
-			results.operations.push(`API Secret configured: ${!!env.API_SECRET}`);
-
-			// Calculate total time
-			const totalTime = Date.now() - startTime;
-			results.timings.total_ms = totalTime;
-			results.operations.push(`Total execution time: ${totalTime}ms`);
-
-			console.log("Demo completed successfully");
-
-			// Return comprehensive response
-			const response = new Response(JSON.stringify({
-				message: "Cloudflare Workers Bindings Demo - Complete!",
-				summary: {
-					operations_performed: results.operations.length,
-					execution_time_ms: totalTime,
-					ip_address: ipData.ip,
-					request_count: newCount
-				},
-				details: results,
-				trace_info: "Check Jaeger UI at http://localhost:16686 for detailed trace visualization"
-			}, null, 2), {
-				headers: {
-					'Content-Type': 'application/json',
-					'X-Demo-Operations': results.operations.length.toString(),
-					'X-Demo-Time': totalTime.toString()
-				}
-			});
-
-			// Demonstrate work continuing after response returned via ctx.waitUntil
-			ctx.waitUntil((async () => {
-				console.log("Handler returned, but work continues via ctx.waitUntil...");
-
-				// Sleep for 20ms to show async work after response
-				await new Promise(resolve => setTimeout(resolve, 20));
-
-				// Do a KV operation to show trace extension
-				const postResponseData = await env.CACHE_KV.get("post-response-demo");
-				console.log("Post-response KV get completed:", postResponseData || "null");
-
-				// Store a timestamp to show the work was done
-				await env.CACHE_KV.put("last-post-response", new Date().toISOString());
-			})());
-
-			return response;
-
-		} catch (error) {
-			console.error("Demo failed:", error);
-			return new Response(JSON.stringify({
-				error: "Demo failed",
-				message: error instanceof Error ? error.message : 'Unknown error',
-				operations_completed: results.operations,
-				partial_results: results
-			}, null, 2), {
-				status: 500,
-				headers: { 'Content-Type': 'application/json' }
-			});
-		}
+		});
 	},
 
 	// Queue consumer for analytics
-	async queue(batch: MessageBatch<any>, env: Env, _ctx: ExecutionContext): Promise<void> {
-		console.log(`Processing ${batch.messages.length} analytics events`);
+	async queue(batch: MessageBatch<any>, env: Env, ctx: ExecutionContext): Promise<void> {
+		const tracing = getTracing(ctx);
+		await tracing.enterSpan('queue.consumer', async (batchSpan) => {
+			batchSpan.setAttribute?.('queue.name', 'analytics-queue');
+			batchSpan.setAttribute?.('queue.batch.size', batch.messages.length);
+			console.log(`Processing ${batch.messages.length} analytics events`);
 
-		// Ensure analytics table exists
-		try {
-			await env.DB?.prepare(`
-				CREATE TABLE IF NOT EXISTS analytics (
-					id INTEGER PRIMARY KEY AUTOINCREMENT,
-					event_type TEXT,
-					user_id TEXT,
-					timestamp INTEGER,
-					data TEXT
-				)
-			`).run();
-		} catch (dbError) {
-			console.log('Could not create analytics table (DB not configured)');
-		}
-
-		for (const message of batch.messages) {
-			try {
-				const event = message.body;
-				console.log('Processing analytics event:', event.type);
-
-				// Store in D1 database (with error handling)
+			// Ensure analytics table exists
+			await tracing.enterSpan('db.create-table.analytics', async (span) => {
 				try {
 					await env.DB?.prepare(`
-						INSERT INTO analytics (event_type, user_id, timestamp, data)
-						VALUES (?1, ?2, ?3, ?4)
-					`).bind(event.type, event.userId, Date.now(), JSON.stringify(event.data)).run();
-					console.log('Analytics event stored in DB');
+						CREATE TABLE IF NOT EXISTS analytics (
+							id INTEGER PRIMARY KEY AUTOINCREMENT,
+							event_type TEXT,
+							user_id TEXT,
+							timestamp INTEGER,
+							data TEXT
+						)
+					`).run();
 				} catch (dbError) {
-					console.log('DB storage failed (continuing with KV only):', dbError);
+					span.setAttribute?.('error', true);
+					console.log('Could not create analytics table (DB not configured)');
 				}
+			});
 
-				// Update KV counters
-				try {
-					const counterKey = `analytics:${event.type}:count`;
-					const current = await env.CACHE_KV?.get(counterKey);
-					const newCount = (parseInt(current || '0') + 1).toString();
-					await env.CACHE_KV?.put(counterKey, newCount);
-					console.log(`Updated analytics counter: ${event.type} = ${newCount}`);
-				} catch (kvError) {
-					console.log('KV update failed:', kvError);
-				}
+			for (const message of batch.messages) {
+				await tracing.enterSpan('queue.process-message', async (msgSpan) => {
+					msgSpan.setAttribute?.('queue.message.id', message.id);
+					try {
+						const event = message.body;
+						msgSpan.setAttribute?.('event.type', event?.type ?? 'unknown');
+						msgSpan.setAttribute?.('event.user_id', event?.userId ?? 'unknown');
+						console.log('Processing analytics event:', event.type);
 
-				message.ack();
-			} catch (error) {
-				console.error('Failed to process analytics event:', error);
-				message.retry();
+						// Store in D1 database (with error handling)
+						await tracing.enterSpan('db.insert.analytics', async (s) => {
+							s.setAttribute?.('db.statement', 'INSERT INTO analytics');
+							try {
+								await env.DB?.prepare(`
+									INSERT INTO analytics (event_type, user_id, timestamp, data)
+									VALUES (?1, ?2, ?3, ?4)
+								`).bind(event.type, event.userId, Date.now(), JSON.stringify(event.data)).run();
+								console.log('Analytics event stored in DB');
+							} catch (dbError) {
+								s.setAttribute?.('error', true);
+								console.log('DB storage failed (continuing with KV only):', dbError);
+							}
+						});
+
+						// Update KV counters
+						await tracing.enterSpan('kv.increment.counter', async (s) => {
+							const counterKey = `analytics:${event.type}:count`;
+							s.setAttribute?.('kv.key', counterKey);
+							try {
+								const current = await env.CACHE_KV?.get(counterKey);
+								const newCount = (parseInt(current || '0') + 1).toString();
+								s.setAttribute?.('kv.value', newCount);
+								await env.CACHE_KV?.put(counterKey, newCount);
+								console.log(`Updated analytics counter: ${event.type} = ${newCount}`);
+							} catch (kvError) {
+								s.setAttribute?.('error', true);
+								console.log('KV update failed:', kvError);
+							}
+						});
+
+						message.ack();
+						msgSpan.setAttribute?.('queue.message.outcome', 'ack');
+					} catch (error) {
+						msgSpan.setAttribute?.('error', true);
+						msgSpan.setAttribute?.('queue.message.outcome', 'retry');
+						console.error('Failed to process analytics event:', error);
+						message.retry();
+					}
+				});
 			}
-		}
+		});
 	},
 } satisfies ExportedHandler<Env>;
