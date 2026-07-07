@@ -19,60 +19,20 @@
 		"streaming_tail_worker", "experimental"
 	],
 	"vars": {
-		"OTEL_ENDPOINT": "http://localhost:4318/v1/traces",
-		"ENVIRONMENT": "development",
-		"API_SECRET": "demo-secret-key"
+		"OTEL_ENDPOINT": "http://localhost:4318/v1/traces"
 	},
-	"kv_namespaces": [
-		{
-			"binding": "CACHE_KV",
-			"id": "cache-namespace-id",
-			"preview_id": "cache-namespace-preview-id"
-		},
-		{
-			"binding": "USER_DATA",
-			"id": "user-data-namespace-id",
-			"preview_id": "user-data-namespace-preview-id"
-		}
-	],
-	"d1_databases": [
-		{
-			"binding": "DB",
-			"database_name": "demo-database",
-			"database_id": "demo-database-id"
-		}
-	],
-	"r2_buckets": [
-		{
-			"binding": "ASSETS",
-			"bucket_name": "demo-assets-bucket"
-		},
-		{
-			"binding": "UPLOADS",
-			"bucket_name": "demo-uploads-bucket"
-		}
-	],
-	"workflows": [
-		{
-			"name": "tenant-workflow",
-			"binding": "TENANT_WORKFLOW",
-			"class_name": "TenantWorkflow"
-		}
-	],
-	"queues": {
-		"producers": [
+	"durable_objects": {
+		"bindings": [
 			{
-				"binding": "ANALYTICS_QUEUE",
-				"queue": "analytics-queue"
-			}
-		],
-		"consumers": [
-			{
-				"queue": "analytics-queue",
-				"max_batch_size": 10,
-				"max_batch_timeout": 5,
-				"max_retries": 3
+				"name": "COUNTER",
+				"class_name": "Counter"
 			}
 		]
-	}
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": ["Counter"]
+		}
+	]
 }
