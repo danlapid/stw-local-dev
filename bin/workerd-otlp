@@ -1,0 +1,23 @@
+#!/bin/sh
+# Stands in for workerd under wrangler/miniflare (MINIFLARE_WORKERD_PATH). Miniflare passes its
+# binary Cap'n Proto config on stdin; this adds an `ExternalServer` for the OTLP/HTTP collector and
+# points `tracing.otlp` at it, then execs the workerd built from a local checkout with the same
+# arguments, so miniflare's control pipe (fd 3) and signals reach workerd directly.
+#
+#   WORKERD_REPO   workerd checkout to run (default: ../workerd next to this project)
+#   OTLP_ADDRESS   collector's OTLP/HTTP address (default: localhost:4318, Jaeger's)
+set -eu
+
+here=$(cd "$(dirname "$0")/.." && pwd)
+repo=${WORKERD_REPO:-$here/../workerd}
+workerd=$repo/bazel-bin/src/workerd/server/workerd
+schema=$repo/src/workerd/server/workerd.capnp
+
+config=$(mktemp "${TMPDIR:-/tmp}/workerd-otlp-config.XXXXXX")
+capnp convert binary:json "$schema" Config \
+  | OTLP_ADDRESS=${OTLP_ADDRESS:-localhost:4318} node "$here/bin/add-otlp-tracing.mjs" \
+  | capnp convert json:binary "$schema" Config > "$config"
+
+exec < "$config"
+rm "$config"
+exec "$workerd" "$@"

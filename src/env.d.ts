@@ -1,5 +1,4 @@
 interface Env {
-	OTEL_ENDPOINT?: string;
 
 	// KV Namespaces
 	CACHE_KV: KVNamespace;

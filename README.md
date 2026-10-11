@@ -1,135 +1,67 @@
-# Cloudflare Workers - Streaming Tail with OTEL Visualization
+# Workers traces in Jaeger, exported by workerd
 
-This project demonstrates how to use Cloudflare Workers' Streaming Tail API to export worker execution traces to OpenTelemetry (OTEL) and visualize them using Jaeger.
+This branch traces the stw-local-dev playground Worker without a tail worker. On `master`, a
+streaming tail handler rebuilds spans in JavaScript from tail events and POSTs them to Jaeger. Here
+the Worker has no tracing code: workerd exports each invocation's spans itself, as OTLP/HTTP
+protobuf, straight to a local Jaeger. This uses the `tracing.otlp` config setting from workerd's
+`dlapid/user-tracing-otlp` branch.
 
-## Features
+```
+curl ──> wrangler dev (miniflare: KV / D1 / R2 / Queues simulators)
+            │
+            └─ bin/workerd-otlp ── adds tracing.otlp ──> workerd (local checkout)
+                                                            │ POST /v1/traces
+                                                            ▼
+                                                  Jaeger :4318 ──> UI :16686
+```
 
-- **Real-time trace streaming** from Cloudflare Workers
-- **Complete OTEL conversion** of Cloudflare trace events
-- **Jaeger visualization** with comprehensive span relationships
-- **Type-safe implementation** using Cloudflare's official types
-- **Local development friendly** setup with Docker
+## Running it
 
-## Architecture
+You need Docker, Node, the `capnp` tool (`brew install capnp`), and a workerd checkout of that
+branch next to this directory (or set `WORKERD_REPO`), built with
+`bazel build //src/workerd/server:workerd`.
 
-The solution consists of:
-
-1. **tailStream handler** - Converts Cloudflare trace events to OTEL format
-2. **Jaeger** - OTEL-compatible trace visualizer
-3. **Docker setup** - Simple local development environment
-
-## Quick Start
-
-### 1. Install Dependencies
-
-```bash
+```sh
 npm install
+npm run jaeger     # docker compose up -d
+npm run dev        # wrangler dev, on http://localhost:8787
+npm run traffic    # in another terminal: 5 requests
 ```
 
-### 2. Start Jaeger (Trace Visualizer)
+Then open <http://localhost:16686> and pick the `core:user:otlp-local-dev` service. Each request is
+one trace:
 
-```bash
-docker compose up -d
+```
+http_request                    workers-runtime           the listener accepting the request
+└ GET / fetch                   core:entry                miniflare's entry Worker
+  └ GET                         core:user:otlp-local-dev  the playground Worker's invocation
+    ├ kv_get                                              one span per binding call ...
+    │ └ GET ... durable_object_storage_exec  kv:ns        ... continuing into miniflare's simulator
+    ├ fetch                                               api.ipify.org (when not cached in KV)
+    ├ d1_run, d1_first, r2_put, r2_list, queue_send, kv_put
+    └ kv_get, kv_put                                      from ctx.waitUntil(), after the response
 ```
 
-This starts Jaeger with:
+The queue consumer's `queue` invocation joins the trace of the request whose message it processed.
+The D1 simulator's spans land at the root of the trace rather than under `d1_run`: their parent is
+a span that is never exported.
 
-- **UI**: <http://localhost:16686>
-- **OTLP HTTP**: <http://localhost:4318>
+## How it works
 
-### 3. Run Worker
+wrangler starts workerd through miniflare, which generates workerd's config and passes it as binary
+Cap'n Proto on stdin. `npm run dev` sets `MINIFLARE_WORKERD_PATH` to `bin/workerd-otlp`, which
+converts that config to JSON with `capnp convert`, adds
 
-```bash
-npx wrangler dev
+```capnp
+services = [..., (name = "otlp-collector", external = (address = "localhost:4318", http = ()))],
+tracing = (otlp = "otlp-collector"),
 ```
 
-### 4. View Traces
+converts it back, and execs the checkout's workerd with miniflare's arguments. `OTLP_ADDRESS`
+points it at a different collector.
 
-1. Make requests to your worker: <http://localhost:8787>
-2. View traces in Jaeger UI: <http://localhost:16686>
-3. Select "cloudflare-worker" service to see traces
+`tracing.otlp` applies to every Worker in the config, so miniflare's own Workers (the entry Worker
+and the binding simulators) export spans too and appear as services of their own in Jaeger.
 
-## Implementation Details
-
-### Supported Trace Events
-
-The `tailStream` handler processes all Cloudflare trace events:
-
-- **`onset`** - Worker invocation start with context
-- **`spanOpen`** - New span creation
-- **`spanClose`** - Span completion with outcome
-- **`attributes`** - Dynamic span attribute addition
-- **`log`** - Console log capture
-- **`exception`** - Error and exception tracking
-- **`return`** - Response information
-- **`outcome`** - Final execution metrics
-- **`diagnosticChannel`** - Diagnostic events
-
-### Trace Conversion
-
-Each Cloudflare event is mapped to OTEL spans with:
-
-- **Proper span relationships** (parent-child)
-- **Rich metadata** (HTTP details, performance metrics)
-- **Structured logging** (console logs as span events)
-- **Error tracking** (exceptions with stack traces)
-
-### Event-Specific Enrichment
-
-- **Fetch events**: HTTP method, URL, status codes, CF properties
-- **Scheduled events**: Cron expressions, execution times
-- **Queue events**: Queue names, batch sizes
-- **Performance**: CPU time, wall time metrics
-- **Script metadata**: Version, tags, execution model
-
-## Configuration Options
-
-### Environment Variables
-
-| Variable | Description | Default | Required |
-|----------|-------------|---------|----------|
-| `OTEL_ENDPOINT` | OTEL traces endpoint URL | `http://localhost:4318/v1/traces` | No |
-
-### Alternative OTEL Exporters
-
-#### Zipkin
-
-```bash
-# Replace Jaeger with Zipkin
-docker run -d -p 9411:9411 --name zipkin openzipkin/zipkin
-
-# Update environment
-OTEL_ENDPOINT=http://localhost:9411/api/v2/spans
-```
-
-#### OTEL Collector
-
-```yaml
-# docker-compose.yml with OTEL Collector
-version: '3.9'
-services:
-  otel-collector:
-    image: otel/opentelemetry-collector:latest
-    command: ["--config=/etc/otel-collector-config.yml"]
-    volumes:
-      - ./otel-collector-config.yml:/etc/otel-collector-config.yml
-    ports:
-      - "4317:4317"   # OTLP gRPC receiver
-      - "4318:4318"   # OTLP HTTP receiver
-
-  jaeger:
-    image: jaegertracing/all-in-one:latest
-    ports:
-      - "16686:16686"
-```
-
-### Custom Service Identification
-
-Modify the converter to use dynamic service names:
-
-```typescript
-// In extractTags method
-tags['service.name'] = onset.scriptName || 'cloudflare-worker';
-tags['service.version'] = onset.scriptVersion?.id || 'unknown';
-tags['service.namespace'] = onset.dispatchNamespace || 'default';
-```
+Pin wrangler to a release whose miniflare is no newer than the workerd checkout: the config is
+converted with the checkout's schema, which drops fields it does not know.

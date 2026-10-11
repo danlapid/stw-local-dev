@@ -1,0 +1,11 @@
+#!/bin/sh
+# Sends requests to the playground Worker, each of which shows up as a trace in Jaeger.
+#   bin/traffic [count] [url]
+set -eu
+count=${1:-5}
+url=${2:-http://localhost:8787/}
+i=0
+while [ "$i" -lt "$count" ]; do
+  curl -sS -o /dev/null -w "%{http_code} %{time_total}s\n" "$url"
+  i=$((i + 1))
+done
